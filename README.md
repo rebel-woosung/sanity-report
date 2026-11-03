@@ -35,6 +35,15 @@ report/
 
 `.complete` 가 있는 폴더는 건너뛰므로 중간에 끊겨도 다시 실행하면 이어받습니다. 다시 받으려면 `FORCE=True` 또는 해당 폴더 삭제.
 
+## 특정 카드만 PASS/FAIL 전부 받기
+
+```bash
+python fetch_card_logs.py
+```
+
+[fetch_card_logs.py](fetch_card_logs.py) 상단 `CARDS`에 넣은 카드 시리얼의 sanity run을 결과와 상관없이 전부 받습니다.
+FAIL은 `report/`, PASS는 `report_pass/`에 받고, 각 폴더의 `index.csv`는 덮어쓰지 않고 기존 행에 합칩니다.
+
 ## 결과 정리 (build별 Fail Summary / Fail Cases)
 
 `report/`에 받아 둔 **FAIL 리포트만** 집계합니다 (PASS는 보지 않음). `script/srt`의 `result.html`과 같은 형태입니다.
