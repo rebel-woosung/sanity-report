@@ -4,6 +4,9 @@
 import csv
 import html
 import importlib.util
+import json
+import re
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -24,6 +27,8 @@ STAGE_NAMES = {
     "qg_hbm": "quality_gate_stage (hbm)",
     "qg_loopback": "quality_gate_stage (loopback)",
 }
+TOP_FAIL_TYPES = 30
+FAIL_CASES_SKIP_BUILDS = {"11", "13", "21", "25"}
 
 _spec = importlib.util.spec_from_file_location("srt_common", SRT_COMMON)
 srt_common = importlib.util.module_from_spec(_spec)
@@ -96,12 +101,16 @@ CSS = """
     max-height: calc(100vh - 80px); overflow-y: auto; }
   .sgroup + .sgroup { margin-top: 14px; }
   .sgroup-title { font-size: 11px; font-weight: 700; letter-spacing: .06em; color: var(--muted); padding: 0 10px 4px; }
-  .sidebar label { display: block; padding: 5px 10px; cursor: pointer; font-size: 13px; font-weight: 600;
-    color: var(--secondary); white-space: nowrap; border-left: 2px solid transparent; border-radius: 0 6px 6px 0; }
-  .sidebar label:hover { color: var(--text); }
-  .sidebar label .cnt { color: var(--muted); font-weight: 400; margin-left: 4px; }
+  .sidebar .sbtn { display: block; width: 100%; text-align: left; padding: 5px 10px; cursor: pointer;
+    font: inherit; font-size: 13px; font-weight: 600; color: var(--secondary); white-space: nowrap;
+    background: none; border: 0; border-left: 2px solid transparent; border-radius: 0 6px 6px 0; }
+  .sidebar .sbtn:hover { color: var(--text); }
+  .sidebar .sbtn.on { color: var(--text); background: var(--head-bg); border-left-color: var(--text); }
+  .sidebar .sbtn:focus-visible { outline: 2px solid var(--group-border); outline-offset: -2px; }
+  .sidebar .sbtn .cnt { color: var(--muted); font-weight: 400; margin-left: 4px; }
   .fail-main { flex: 1; min-width: 0; }
-  .panel { display: none; }
+  .panel { margin-bottom: 26px; }
+  .panel.out, .panel.zero { display: none; }
   .panel-head { font-size: 16px; font-weight: 700; margin: 0 0 10px; }
   #fails td { vertical-align: top; }
   #fails tr.group-start > td { border-top: 2px solid var(--group-border); }
@@ -112,13 +121,32 @@ CSS = """
   .bin-val { font-weight: 700; }
   .msg { display: block; font-size: 12px; color: var(--secondary); }
   a.log { color: var(--secondary); font-size: 12px; }
+  .fc-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 14px; margin: 0 0 16px;
+    padding: 10px 12px; border: 1px solid var(--grid); border-radius: 10px; background: var(--surface); }
+  .fc-filters label { display: grid; gap: 3px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  .fc-filters select, .fc-filters input[type="search"], .fc-filters button { font: inherit; font-size: 13px;
+    color: var(--text); background: var(--surface); border: 1px solid var(--grid); border-radius: 6px;
+    padding: 4px 8px; color-scheme: light dark; }
+  .fc-filters select#fc-kind { max-width: 22rem; }
+  .fc-filters input[type="search"] { width: 15rem; max-width: 100%; }
+  .fc-filters button { cursor: pointer; color: var(--secondary); font-weight: 600; }
+  .fc-filters button:hover { color: var(--text); border-color: var(--group-border); }
+  .fc-count { margin-left: auto; font-size: 12px; color: var(--secondary); font-variant-numeric: tabular-nums;
+    padding-bottom: 5px; }
+  .sidebar .sbtn.zero { opacity: .45; }
+  .sgroup-all { margin-bottom: 14px; }
+  .panel-head .pcount { font-size: 12px; font-weight: 600; color: var(--muted); margin-left: 8px; }
+  .fc-empty { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+  .failwrap tbody[hidden] { display: none; }
+  .failwrap tr.nomatch > td:not([rowspan]) { opacity: .38; }
   @media (max-width: 720px) {
     body { padding: 16px 16px 40px; }
     .fail-layout { flex-direction: column; gap: 12px; }
     .sidebar { position: static; width: 100%; max-height: none; display: flex; gap: 12px; overflow-x: auto; }
     .sgroup { display: flex; align-items: center; }
     .sgroup + .sgroup { margin-top: 0; }
-    .sidebar label { border-left: 0; border-radius: 6px; }
+    .sgroup-all { margin-bottom: 0; }
+    .sidebar .sbtn { width: auto; border-left: 0; border-radius: 6px; }
   }
 """
 
@@ -132,6 +160,129 @@ document.getElementById("summary").addEventListener("click", function (e) {
   detail.classList.toggle("open");
   btn.classList.toggle("open");
 });
+"""
+
+FAIL_FILTER_JS = """
+(function () {
+  var wrap = document.querySelector(".failwrap");
+  var from = document.getElementById("fc-from");
+  if (!wrap || !from) return;
+  var to = document.getElementById("fc-to"), kind = document.getElementById("fc-kind"),
+      q = document.getElementById("fc-q"), out = document.getElementById("fc-count"),
+      empty = document.getElementById("fc-empty");
+  var panels = Array.prototype.slice.call(wrap.querySelectorAll(".panel[data-b]"));
+  var btns = Array.prototype.slice.call(wrap.querySelectorAll(".sidebar .sbtn"));
+  var listed = {};
+  Array.prototype.forEach.call(kind.options, function (o) { if (o.value && o.value !== "__other") listed[o.value] = true; });
+  var SYM = {};
+  try { SYM = JSON.parse(document.getElementById("fc-sym").textContent); } catch (err) { SYM = {}; }
+  var TOP = parseInt(kind.getAttribute("data-top"), 10) || 30;
+  var lastRange = "";
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+  function rebuildKinds(lo, hi) {
+    var key = lo + "-" + hi;
+    if (key === lastRange) return;
+    lastRange = key;
+    var counts = {};
+    panels.forEach(function (p) {
+      var b = parseInt(p.getAttribute("data-b"), 10);
+      if (b < lo || b > hi) return;
+      Array.prototype.forEach.call(p.querySelectorAll("tr[data-k]"), function (tr) {
+        var t = tr.getAttribute("data-k");
+        counts[t] = (counts[t] || 0) + 1;
+      });
+    });
+    var types = Object.keys(counts).sort(function (a, b) {
+      return counts[b] - counts[a] || (a < b ? -1 : a > b ? 1 : 0);
+    });
+    var cut = types.length > TOP ? counts[types[TOP - 1]] : 0;
+    var prev = kind.value, opts = '<option value="">전체</option>', restN = 0, restRuns = 0;
+    listed = {};
+    types.forEach(function (t) {
+      if (counts[t] >= cut) {
+        listed[t] = true;
+        opts += '<option value="' + esc(t) + '">' + esc(t) + (SYM[t] ? " · " + esc(SYM[t]) : "") +
+          " (" + counts[t] + ")</option>";
+      } else {
+        restN++;
+        restRuns += counts[t];
+      }
+    });
+    if (restN) opts += '<option value="__other">그 외 ' + restN + "종 (" + restRuns + ")</option>";
+    kind.innerHTML = opts;
+    kind.value = (prev && (listed[prev] || (prev === "__other" && restN))) ? prev : "";
+  }
+  function kindOk(tr, k) {
+    if (!k) return true;
+    var t = tr.getAttribute("data-k");
+    return k === "__other" ? !listed[t] : t === k;
+  }
+  function apply() {
+    var lo = parseInt(from.value, 10), hi = parseInt(to.value, 10);
+    if (lo > hi) { var t = lo; lo = hi; hi = t; }
+    rebuildKinds(lo, hi);
+    var k = kind.value, text = q.value.trim().toLowerCase(), active = !!(k || text);
+    var nDev = 0, nRun = 0, total = 0, perB = {};
+    panels.forEach(function (p) {
+      var b = parseInt(p.getAttribute("data-b"), 10), inRange = b >= lo && b <= hi, shown = 0;
+      Array.prototype.forEach.call(p.querySelectorAll("tbody.dev"), function (tb) {
+        var any = false;
+        Array.prototype.forEach.call(tb.querySelectorAll("tr[data-k]"), function (tr) {
+          var ok = kindOk(tr, k) && (!text || tr.getAttribute("data-q").indexOf(text) >= 0);
+          tr.classList.toggle("nomatch", active && !ok);
+          if (ok) { any = true; if (inRange) nRun++; }
+        });
+        tb.hidden = !any;
+        if (any) shown++;
+      });
+      p.classList.toggle("out", !inRange);
+      p.classList.toggle("zero", shown === 0);
+      var pc = p.querySelector(".pcount");
+      if (pc) pc.textContent = shown + " cards";
+      if (inRange) nDev += shown;
+      perB[b] = shown;
+      total += shown;
+    });
+    var full = from.selectedIndex === 0 && to.selectedIndex === to.options.length - 1;
+    btns.forEach(function (bt) {
+      var key = bt.getAttribute("data-b");
+      var c = key === "all" ? total : (perB[parseInt(key, 10)] || 0);
+      bt.classList.toggle("zero", c === 0);
+      bt.classList.toggle("on", key === "all" ? full : (from.value === key && to.value === key));
+      var cnt = bt.querySelector(".cnt");
+      if (cnt) cnt.textContent = c;
+    });
+    if (empty) empty.hidden = nDev > 0;
+    out.textContent = nDev + " cards · " + nRun + " fail runs";
+  }
+  btns.forEach(function (bt) {
+    bt.addEventListener("click", function () {
+      var key = bt.getAttribute("data-b");
+      if (key === "all") {
+        from.selectedIndex = 0;
+        to.selectedIndex = to.options.length - 1;
+      } else {
+        from.value = key;
+        to.value = key;
+      }
+      apply();
+    });
+  });
+  [from, to, kind].forEach(function (el) { el.addEventListener("change", apply); });
+  q.addEventListener("input", apply);
+  document.getElementById("fc-reset").addEventListener("click", function () {
+    from.selectedIndex = 0;
+    to.selectedIndex = to.options.length - 1;
+    kind.value = "";
+    q.value = "";
+    apply();
+  });
+  apply();
+})();
 """
 
 
@@ -270,40 +421,100 @@ def render_device(d, show_build=False):
             lead = f'<td class="serial"{span}>{esc(d["build"])}</td>' if show_build else ""
             dev = (lead + f'<td class="serial"{span}>{esc(d["card"])}</td>'
                    f'<td class="tests"{span}>{len(rs)}</td>')
-        out.append(f'<tr class="{"group-start" if i == 0 else ""}">{dev}{run_cells(r)}</tr>')
+        out.append(f'<tr class="{"group-start" if i == 0 else ""}"{run_attrs(r)}>{dev}{run_cells(r)}</tr>')
     return "".join(out)
 
 
+def fail_type(r):
+    """Fail type of one run: its bin code."""
+    return (r.get("bin") or "").strip() or "(bin 없음)"
+
+
+def short_message(msg):
+    """Symptom of a message without the stage prefix, parenthesised detail and chiplet number."""
+    m = re.sub(r"^\w+_stage:\s*", "", (msg or "").strip())
+    m = re.sub(r"\s*\(.*?\)", "", m)
+    return re.sub(r"\bCL\d\b", "CLx", m).strip()
+
+
+def run_attrs(r):
+    """Filter keys of one run row: fail type and lower-cased search text."""
+    text = " ".join((r.get(k) or "").strip() for k in ("card", "bin", "message")).lower()
+    return f' data-k="{esc(fail_type(r))}" data-q="{esc(text)}"'
+
+
+def render_filters(devices, ordered):
+    """Filter bar over the Fail Cases panels: Build From / To, fail type, search."""
+    builds = sorted({(max(x["order"] for x in devs), name) for name, devs in ordered})
+
+    def build_opts(pick):
+        return "".join(f'<option value="{o}"{" selected" if i == pick else ""}>{esc(n)}</option>'
+                       for i, (o, n) in enumerate(builds))
+
+    runs = [r for d in devices for r in d["runs"]]
+    counts = Counter(fail_type(r) for r in runs)
+    symptoms = {}
+    for r in runs:
+        symptoms.setdefault(fail_type(r), Counter())[short_message(r.get("message"))] += 1
+    types = sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+    cut = types[TOP_FAIL_TYPES - 1][1] if len(types) > TOP_FAIL_TYPES else 0
+    top = [(t, n) for t, n in types if n >= cut]
+    rest = [(t, n) for t, n in types if n < cut]
+    kind_opts = "".join(
+        f'<option value="{esc(t)}">{esc(t)} · {esc(symptoms[t].most_common(1)[0][0])} ({n})</option>'
+        for t, n in top)
+    if rest:
+        kind_opts += f'<option value="__other">그 외 {len(rest)}종 ({sum(n for _, n in rest)})</option>'
+    sym = {t: c.most_common(1)[0][0] for t, c in symptoms.items()}
+    sym_json = json.dumps(sym, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    return (
+        '<div class="fc-filters" role="group" aria-label="Fail Cases 필터">'
+        f'<script type="application/json" id="fc-sym">{sym_json}</script>'
+        f'<label for="fc-from">Build From<select id="fc-from">{build_opts(0)}</select></label>'
+        f'<label for="fc-to">Build To<select id="fc-to">{build_opts(len(builds) - 1)}</select></label>'
+        f'<label for="fc-kind">Fail 유형<select id="fc-kind" data-top="{TOP_FAIL_TYPES}">'
+        f'<option value="">전체</option>{kind_opts}</select></label>'
+        '<label for="fc-q">검색<input type="search" id="fc-q" placeholder="card serial · bin · message"></label>'
+        '<button type="button" id="fc-reset">초기화</button>'
+        '<span class="fc-count" id="fc-count" aria-live="polite"></span>'
+        "</div>"
+    )
+
+
 def render_fails(devices):
+    devices = [d for d in devices if d["build"] not in FAIL_CASES_SKIP_BUILDS]
     by_build = {}
     for d in devices:
         by_build.setdefault(d["build"], []).append(d)
     ordered = sorted(by_build.items(), key=lambda kv: max(x["order"] for x in kv[1]), reverse=True)
 
     head = "".join(f"<th>{h}</th>" for h in DETAIL_COLUMNS)
-    radios, panels, families, css = [], [], {}, []
-    for i, (name, devs) in enumerate(ordered):
+    panels, families = [], {}
+    for name, devs in ordered:
         devs.sort(key=lambda d: d["runs"][0]["ts"])
-        radios.append(f'<input type="radio" name="wk" id="wk{i}"{" checked" if i == 0 else ""}>')
+        order = max(x["order"] for x in devs)
         families.setdefault(build_family(name), []).append(
-            f'<label for="wk{i}">{esc(name)}<span class="cnt">{len(devs)}</span></label>')
-        rows = "".join(render_device(d) for d in devs)
-        panels.append(f'<div class="panel" id="p{i}"><div class="panel-head">{esc(name)}</div>'
+            f'<button type="button" class="sbtn" data-b="{order}">{esc(name)}'
+            f'<span class="cnt">{len(devs)}</span></button>')
+        rows = "".join(f'<tbody class="dev">{render_device(d)}</tbody>' for d in devs)
+        panels.append(f'<div class="panel" data-b="{order}">'
+                      f'<div class="panel-head">{esc(name)}<span class="pcount"></span></div>'
                       f'<div class="scroll"><table><thead><tr>{head}</tr></thead>'
-                      f'<tbody>{rows}</tbody></table></div></div>')
-        css.append(f'#wk{i}:checked ~ .fail-layout #p{i} {{ display: block; }}')
-        css.append(f'#wk{i}:checked ~ .fail-layout label[for="wk{i}"] '
-                   '{ color: var(--text); background: var(--head-bg); border-left-color: var(--text); }')
-    sidebar = "".join(
-        f'<div class="sgroup"><div class="sgroup-title">{esc(f)}</div>{"".join(ls)}</div>'
-        for f, ls in families.items())
-    markup = (f'<div class="failwrap">{"".join(radios)}<div class="fail-layout">'
-              f'<nav class="sidebar">{sidebar}</nav><div class="fail-main">{"".join(panels)}</div>'
-              f'</div></div>')
+                      f'{rows}</table></div></div>')
+    sidebar = (f'<div class="sgroup sgroup-all"><button type="button" class="sbtn on" data-b="all">전체'
+               f'<span class="cnt">{len(devices)}</span></button></div>'
+               + "".join(f'<div class="sgroup"><div class="sgroup-title">{esc(f)}</div>{"".join(bs)}</div>'
+                         for f, bs in families.items()))
+    markup = (f'<div class="failwrap">{render_filters(devices, ordered)}'
+              f'<div class="fail-layout">'
+              f'<nav class="sidebar" aria-label="Build 범위 빠른 선택">{sidebar}</nav><div class="fail-main">'
+              '<p class="fc-empty" id="fc-empty" hidden>조건에 맞는 fail이 없습니다.</p>'
+              f'{"".join(panels)}</div>'
+              f'</div></div><script>{FAIL_FILTER_JS}</script>')
     n_runs = sum(len(d["runs"]) for d in devices)
     counts = (f"<b>{n_runs}</b> fail runs &middot; <b>{len(devices)}</b> cards &middot; "
               f"<b>{len(ordered)}</b> builds")
-    return markup, "\n  ".join(css), counts
+    return markup, "", counts
 
 
 def render_html(runs, devices, builds):

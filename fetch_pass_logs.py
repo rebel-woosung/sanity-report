@@ -4,7 +4,7 @@
 import importlib.util
 import os
 
-RECENT = 20
+RECENT = 200
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location(
